@@ -15,3 +15,6 @@
 - **#5** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Repair gate failures (1.0.0, attempt 2)
   - Commit: `fb9691a46098588c9e317e80d1d283d917cfb032`
   - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/5
+- **#6** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Activate safe conservative fallback (1.0.0)
+  - Commit: `85845e89a4e471d7f5e0ba4ed4554937f35ea73a`
+  - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/6
