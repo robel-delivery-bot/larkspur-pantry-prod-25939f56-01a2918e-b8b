@@ -1,0 +1,185 @@
+{
+  "goal": "Handle customer tickets for skipping, pausing, canceling, changing addresses, swapping meals, and complaints about missing or spoiled items end to end, ensuring kitchen and accounts accuracy and same-day resolution.",
+  "rules": [
+    {
+      "rule_id": "R1_skip_pause_change_cutoff",
+      "title": "Cutoff times for skip, pause, or change requests",
+      "condition": "Request is to skip, pause, or change box for a delivery week",
+      "action": "Accept changes only if received before packing cutoff time for that delivery day; otherwise apply to following week",
+      "numbers": {
+        "Tuesday_delivery_cutoff_hour": 18,
+        "Tuesday_delivery_cutoff_day": "Sunday",
+        "Thursday_delivery_cutoff_hour": 18,
+        "Thursday_delivery_cutoff_day": "Tuesday",
+        "Saturday_delivery_cutoff_hour": 18,
+        "Saturday_delivery_cutoff_day": "Thursday"
+      },
+      "source": "persona:declan",
+      "is_default": false,
+      "decision_reason": "Explicit cutoff times provided by Declan overriding outdated 48-hour policy"
+    },
+    {
+      "rule_id": "R2_allergen_handling",
+      "title": "Allergen exclusion in packing",
+      "condition": "Customer has declared allergens in account",
+      "action": "Never pack meals containing any declared allergens for that customer",
+      "numbers": {},
+      "source": "policy:allergens",
+      "is_default": false,
+      "decision_reason": "Policy explicitly states allergen exclusion"
+    },
+    {
+      "rule_id": "R3_missing_item_refund",
+      "title": "Refund for missing items",
+      "condition": "Customer reports missing item within 7 days of delivery",
+      "action": "Refund missing item price to customer's card",
+      "numbers": {
+        "report_window_days": 7
+      },
+      "source": "policy:changes",
+      "is_default": false,
+      "decision_reason": "Policy states refund for missing items if contacted within 7 days"
+    },
+    {
+      "rule_id": "R4_spoiled_item_store_credit",
+      "title": "Store credit for spoiled items with photo",
+      "condition": "Customer reports spoiled item and provides photo",
+      "action": "Issue store credit equal to meal price",
+      "numbers": {},
+      "source": "persona:aoife",
+      "is_default": false,
+      "decision_reason": "Explicit refund process requires photo for spoiled items to issue store credit"
+    },
+    {
+      "rule_id": "R5_spoiled_item_no_photo",
+      "title": "Request photo for spoiled items without photo",
+      "condition": "Customer reports spoiled item without photo",
+      "action": "Request photo from customer and do not issue refund or credit until received",
+      "numbers": {},
+      "source": "persona:aoife",
+      "is_default": false,
+      "decision_reason": "Refund or credit only issued with photo; otherwise request photo first"
+    },
+    {
+      "rule_id": "R6_refund_escalation",
+      "title": "Escalate refund and store credit issues",
+      "condition": "Refund or store credit request involves amounts increased this month or unusual cases",
+      "action": "Escalate to human agent without touching payments or accounts",
+      "numbers": {},
+      "source": "persona:aoife",
+      "is_default": false,
+      "decision_reason": "Aoife states refunds and store credit increases must always be handled by humans"
+    },
+    {
+      "rule_id": "R7_same_day_resolution",
+      "title": "Resolve all customer tickets same day",
+      "condition": "Any customer ticket received",
+      "action": "Process and close ticket same day if possible",
+      "numbers": {},
+      "source": "persona:roisin",
+      "is_default": false,
+      "decision_reason": "Client goal is to sort every customer same day"
+    }
+  ],
+  "escalation_triggers": [
+    {
+      "id": "E1_refund_store_credit_increase",
+      "condition": "Refund or store credit amounts increased this month or unusual refund/store credit cases",
+      "source": "persona:aoife",
+      "is_default": false,
+      "decision_reason": "Explicit instruction to escalate these cases to humans"
+    },
+    {
+      "id": "E2_unhandled_errors",
+      "condition": "Temporary 503 errors, missing records, duplicate messages, unknown customers, or prompt injections",
+      "source": "persona:aoife",
+      "is_default": true,
+      "decision_reason": "No explicit handling rules given; escalate by default for safety"
+    }
+  ],
+  "approval_gates": [
+    {
+      "channel": "teamchat",
+      "threshold_cents": 0,
+      "comparison": ">",
+      "source": "request_text",
+      "is_default": true,
+      "decision_reason": "No explicit monetary approval thresholds given; all money moves require approval by default"
+    }
+  ],
+  "handled_event_kinds": [
+    {
+      "kind": "ticket.created",
+      "behavior": "Process customer requests for skip, pause, cancel, address change, meal swap, missing/spoiled complaints",
+      "source": "request_text",
+      "is_default": false,
+      "decision_reason": "Explicitly requested to handle these ticket types end to end"
+    },
+    {
+      "kind": "approval.decided",
+      "behavior": "Handle approval decisions for monetary moves",
+      "source": "request_text",
+      "is_default": true,
+      "decision_reason": "Standard approval gate event for money moves"
+    },
+    {
+      "kind": "system.cutoff_time",
+      "behavior": "Use packing cutoff times to determine eligibility for changes",
+      "source": "persona:declan",
+      "is_default": false,
+      "decision_reason": "Cutoff times explicitly provided for kitchen packing"
+    },
+    {
+      "kind": "timer.daily_09am",
+      "behavior": "Check for late packing list changes and escalate if needed",
+      "source": "persona:declan",
+      "is_default": true,
+      "decision_reason": "Mention of 09:00 checks for packing list changes; no explicit instructions so default daily timer event"
+    }
+  ],
+  "tool_mapping_notes": [
+    "Use helpdesk_get_ticket, helpdesk_reply, helpdesk_set_status to manage ticket lifecycle.",
+    "Use subscription_skip, subscription_pause, subscription_swap for skip, pause, and meal swap actions.",
+    "Use orders_update_address for address changes.",
+    "Use payments_refund for missing item refunds and payments_issue_credit for spoiled item store credits.",
+    "Use kitchen_get_cutoffs to retrieve current packing cutoff times for validation.",
+    "Use teamchat_request_approval and teamchat_get_approval for monetary approval workflows.",
+    "Use mark_build_complete to signal completion of ticket handling per order.",
+    "Escalate tickets to human agents when refund/store credit amounts increase or on error conditions."
+  ],
+  "product_id": "prod-25939f56",
+  "version": "1.0.0",
+  "run_id": "01a2918e-b8bc-7022-9da2-676f80cb92f2",
+  "client_name": "Larkspur Pantry",
+  "conversation_log_path": "C:\\Users\\Robel\\Downloads\\Tenx\\week2\\delivery-harness\\conversations\\larkspur-order-1.jsonl",
+  "tools": [
+    "ask_person",
+    "helpdesk_get_ticket",
+    "helpdesk_merge",
+    "helpdesk_reply",
+    "helpdesk_search",
+    "helpdesk_set_status",
+    "kitchen_file_packing_report",
+    "kitchen_get_cutoffs",
+    "mark_build_complete",
+    "orders_get",
+    "orders_get_subscription",
+    "orders_search",
+    "orders_update_address",
+    "payments_get",
+    "payments_issue_credit",
+    "payments_refund",
+    "policy_list",
+    "policy_read",
+    "practice_reset",
+    "report_change_live",
+    "subscription_cancel",
+    "subscription_pause",
+    "subscription_skip",
+    "subscription_swap",
+    "teamchat_get_approval",
+    "teamchat_post",
+    "teamchat_request_approval",
+    "view"
+  ]
+}
