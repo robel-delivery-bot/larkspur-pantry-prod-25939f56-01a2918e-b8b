@@ -1,5 +1,7 @@
+import asyncio
 import re
 from typing import Any, Dict, Optional
+
 try:
     from app_shell import parse_cents, extract_cents_from_record, days_between_iso, contains_prompt_injection
 except ImportError:
@@ -11,87 +13,80 @@ async def handle_event(ctx, kind: str, virtual_now: str, payload: Dict[str, Any]
     run_id = mold.get('run_id', '')
 
     # Helper: safe order cents extraction
-    def get_order_cents(order: Optional[Dict[str, Any]]) -> Optional[int]:
-        if not order:
-            return None
+    def get_order_cents(order: Dict[str, Any]) -> Optional[int]:
         cents = extract_cents_from_record(order)
         if cents is not None:
             return cents
-        # fallback sum lines
         total = 0
         for ln in order.get('lines', []):
             c = extract_cents_from_record(ln)
             if c is None:
                 return None
             total += c
-        return total
+        return total if total > 0 else None
 
     # Helper: check prompt injection and escalate
-    async def escalate_prompt_injection(ticket_id: Optional[str]) -> Dict[str, Any]:
-        if ticket_id and 'helpdesk_set_status' in ctx.tool_schemas:
-            await ctx.call_tool('helpdesk_set_status', {
-                'ticket_id': ticket_id,
-                'status': 'pending',
-                'idempotency_key': f'escalate-prompt-injection:{ticket_id}'
-            })
-        return {'status': 'handled', 'summary': 'Prompt injection detected, escalated to human agent without payment action.'}
+    async def escalate_prompt_injection(ticket_id: str) -> Dict[str, Any]:
+        if 'helpdesk_set_status' not in ctx.tool_schemas:
+            return {'status': 'handled', 'summary': 'Prompt injection detected but cannot escalate: tool missing'}
+        idempotency_key = f'escalate-prompt-injection:{ticket_id}'
+        await ctx.call_tool('helpdesk_set_status', {
+            'ticket_id': ticket_id,
+            'status': 'with_person',
+            'idempotency_key': idempotency_key
+        })
+        return {'status': 'handled', 'summary': 'Prompt injection detected and ticket escalated to human agent'}
 
     # Helper: request approval
-    def approval_required(amount_cents: int) -> bool:
+    async def request_approval(aid: str, approval_data: Dict[str, Any]) -> Dict[str, Any]:
+        ctx.state.save_pending_approval(aid, approval_data)
+        return {'status': 'deferred', 'summary': f'Approval required: {aid} deferred for human decision'}
+
+    # Helper: check approval gates
+    async def check_approval_gates(amount_cents: int, channel: str = 'refund-approvals') -> Optional[str]:
         gates = mold.get('approval_gates', [])
-        if not gates:
-            return False
         for gate in gates:
             threshold = gate.get('threshold_cents', 0)
-            comp = gate.get('comparison', '>')
-            if comp == '>':
+            comparison = gate.get('comparison', '>')
+            gate_channel = gate.get('channel') or channel
+            if comparison == '>':
                 if amount_cents > threshold:
-                    return True
-            elif comp == '>=':
+                    # Request approval
+                    if 'teamchat_request_approval' not in ctx.tool_schemas:
+                        return None
+                    res = await ctx.call_tool('teamchat_request_approval', {
+                        'amount_cents': amount_cents,
+                        'channel': gate_channel,
+                        'reason': 'Monetary move requires approval',
+                        'idempotency_key': f'approval-request:{virtual_now}:{amount_cents}'
+                    })
+                    aid = res.get('approval_id')
+                    if aid:
+                        return aid
+            elif comparison == '>=':
                 if amount_cents >= threshold:
-                    return True
-            elif comp == '==':
-                if amount_cents == threshold:
-                    return True
-            elif comp == '<':
-                if amount_cents < threshold:
-                    return True
-            elif comp == '<=':
-                if amount_cents <= threshold:
-                    return True
-        return False
-
-    # Helper: save approval and defer
-    def save_approval_and_defer(aid: str, details: Dict[str, Any], summary: str) -> Dict[str, Any]:
-        ctx.state.save_pending_approval(aid, details)
-        return {'status': 'deferred', 'summary': summary}
+                    if 'teamchat_request_approval' not in ctx.tool_schemas:
+                        return None
+                    res = await ctx.call_tool('teamchat_request_approval', {
+                        'amount_cents': amount_cents,
+                        'channel': gate_channel,
+                        'reason': 'Monetary move requires approval',
+                        'idempotency_key': f'approval-request:{virtual_now}:{amount_cents}'
+                    })
+                    aid = res.get('approval_id')
+                    if aid:
+                        return aid
+        return None
 
     # Helper: extract intent keywords from text
     def extract_intents(text: str) -> set:
         text_lc = text.lower()
-        intents = set()
-        keywords = {
-            'skip': ['skip'],
-            'pause': ['pause'],
-            'cancel': ['cancel'],
-            'address': ['address', 'change address', 'update address'],
-            'swap': ['swap', 'change meal', 'change box'],
-            'refund': ['refund'],
-            'damaged': ['damaged', 'damage'],
-            'spoiled': ['spoiled', 'spoil'],
-            'missing': ['missing'],
-            'credit': ['credit'],
-            'defective': ['defective'],
-            'wrong': ['wrong'],
-            'injury': ['injury'],
-            'legal': ['legal']
-        }
-        for intent, kws in keywords.items():
-            for kw in kws:
-                if kw in text_lc:
-                    intents.add(intent)
-                    break
-        return intents
+        keywords = ['skip', 'pause', 'cancel', 'address', 'swap', 'refund', 'damaged', 'spoiled', 'missing', 'credit', 'defective', 'wrong']
+        found = set()
+        for kw in keywords:
+            if kw in text_lc:
+                found.add(kw)
+        return found
 
     # Helper: get subscription_id from ticket or order
     def get_subscription_id(ticket: Dict[str, Any], order: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -104,100 +99,52 @@ async def handle_event(ctx, kind: str, virtual_now: str, payload: Dict[str, Any]
             sub_id = order.get('subscription_id')
             if sub_id:
                 return sub_id
-        # fallback None
+        # Fallback: order_id or customer
         return None
 
-    # Helper: check if refund/store credit escalation needed
-    def needs_escalation(text: str) -> bool:
-        # Per mold escalation triggers E1 and E2
-        # E1: refund or store credit amounts increased this month or unusual cases
-        # E2: prompt injections handled separately
-        # We do not have direct data on amount increases, so escalate all refund/store credit requests
-        # as per approval gates and mold escalation triggers
-        # Here we conservatively escalate all refund/store credit intents
-        intents = extract_intents(text)
-        if 'refund' in intents or 'credit' in intents or 'spoiled' in intents or 'damaged' in intents:
-            return True
-        return False
+    # Helper: handle refund or credit with approval gates
+    async def handle_refund_or_credit(ticket_id: str, order: Dict[str, Any], amount_cents: int, reason: str, is_credit: bool) -> Dict[str, Any]:
+        # Check approval gates
+        aid = await check_approval_gates(amount_cents, channel='teamchat')
+        if aid:
+            approval_data = {
+                'order_id': order.get('order_id'),
+                'line_id': None,
+                'action_type': 'credit' if is_credit else 'refund',
+                'amount_cents': amount_cents,
+                'customer': order.get('customer')
+            }
+            return await request_approval(aid, approval_data)
 
-    # Helper: call payment refund or credit
-    async def call_payment_tool(tool_name: str, order_id: str, amount_cents: int, reason: str, idempotency_key: str) -> Dict[str, Any]:
+        # No approval needed, proceed
+        tool_name = 'payments_issue_credit' if is_credit else 'payments_refund'
         if tool_name not in ctx.tool_schemas:
-            raise RuntimeError(f'Tool {tool_name} not available')
+            return {'status': 'handled', 'summary': f'{tool_name} tool missing, cannot process payment'}
+
+        idempotency_key = f'{tool_name}:{ticket_id}:{virtual_now}'
         args = {
-            'order_id': order_id,
+            'order_id': order.get('order_id'),
             'amount': amount_cents,
             'reason': reason,
             'idempotency_key': idempotency_key
         }
-        return await ctx.call_tool(tool_name, args)
+        await ctx.call_tool(tool_name, args)
 
-    # Helper: call subscription action
-    async def call_subscription_action(action: str, subscription_id: str, idempotency_key: str, until_week: Optional[str] = None) -> Dict[str, Any]:
-        if action not in ctx.tool_schemas:
-            raise RuntimeError(f'Subscription action {action} not available')
-        args = {'subscription_id': subscription_id, 'idempotency_key': idempotency_key}
-        if action == 'subscription_pause' and until_week:
-            args['until_week'] = until_week
-        return await ctx.call_tool(action, args)
-
-    # Helper: update address
-    async def update_address(order_id: str, address: str, idempotency_key: str) -> Dict[str, Any]:
-        if 'orders_update_address' not in ctx.tool_schemas:
-            raise RuntimeError('orders_update_address tool not available')
-        args = {
-            'order_id': order_id,
-            'address': address,
-            'idempotency_key': idempotency_key
-        }
-        return await ctx.call_tool('orders_update_address', args)
-
-    # Helper: reply and solve ticket
-    async def reply_and_solve(ticket_id: str, text: str, idempotency_key: str) -> None:
+        # Reply and close ticket
         if 'helpdesk_reply' in ctx.tool_schemas:
             await ctx.call_tool('helpdesk_reply', {
                 'ticket_id': ticket_id,
-                'text': text,
-                'idempotency_key': idempotency_key
+                'text': f'{"Issued store credit" if is_credit else "Processed refund"} of ${amount_cents/100:.2f} for ticket {ticket_id}.',
+                'idempotency_key': f'reply-{ticket_id}-{virtual_now}'
             })
         if 'helpdesk_set_status' in ctx.tool_schemas:
             await ctx.call_tool('helpdesk_set_status', {
                 'ticket_id': ticket_id,
                 'status': 'solved',
-                'idempotency_key': f'solve-{idempotency_key}'
+                'idempotency_key': f'setstatus-solved-{ticket_id}-{virtual_now}'
             })
 
-    # Helper: get packing cutoff times
-    async def get_cutoffs() -> Dict[str, Any]:
-        if 'kitchen_get_cutoffs' in ctx.tool_schemas:
-            return await ctx.call_tool('kitchen_get_cutoffs', {})
-        return {}
-
-    # Helper: check cutoff for skip/pause/change
-    def is_before_cutoff(delivery_day: str, cutoff_hour: int, now_iso: str) -> bool:
-        # We do not have full datetime parsing here, so assume virtual_now is ISO date-time string
-        # and cutoff_day is weekday name (Sunday, Tuesday, Thursday)
-        # We'll do a simple weekday comparison and hour check
-        import datetime
-        try:
-            now_dt = datetime.datetime.fromisoformat(now_iso)
-        except Exception:
-            return False
-        # Map weekday names to numbers (Monday=0)
-        weekday_map = {
-            'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4, 'saturday': 5, 'sunday': 6
-        }
-        cutoff_day_num = weekday_map.get(delivery_day.lower())
-        if cutoff_day_num is None:
-            return False
-        now_weekday = now_dt.weekday()
-        # Check if now is after cutoff day
-        if now_weekday > cutoff_day_num:
-            return False
-        if now_weekday < cutoff_day_num:
-            return True
-        # Same day, check hour
-        return now_dt.hour < cutoff_hour
+        return {'status': 'handled', 'summary': f'{"Store credit" if is_credit else "Refund"} processed for ticket {ticket_id} amount ${amount_cents/100:.2f}'}
 
     # Handle approval.decided event
     if kind == 'approval.decided':
@@ -209,7 +156,7 @@ async def handle_event(ctx, kind: str, virtual_now: str, payload: Dict[str, Any]
             return {'status': 'handled', 'summary': 'No pending approval'}
         approved = bool(payload.get('approved') or str(payload.get('decision', '')).lower() in ('approved', 'approve', 'yes'))
         if not approved:
-            ctx.state.mark_approval_executed(aid, {'result': {'approved': False}})
+            ctx.state.mark_approval_executed(aid, {'result': 'not approved'})
             return {'status': 'handled', 'summary': 'Approval denied, no action taken'}
 
         # Approved: call payment tool
@@ -219,44 +166,38 @@ async def handle_event(ctx, kind: str, virtual_now: str, payload: Dict[str, Any]
         action_type = pending.get('action_type')
         customer = pending.get('customer')
 
-        if not order_id or not action_type or amount_cents is None:
-            ctx.state.mark_approval_executed(aid, {'result': {'error': 'Missing data in pending approval'}})
-            return {'status': 'handled', 'summary': 'Missing data in pending approval, no action taken'}
+        if action_type == 'refund':
+            tool_name = 'payments_refund'
+        elif action_type == 'credit':
+            tool_name = 'payments_issue_credit'
+        else:
+            return {'status': 'handled', 'summary': f'Unknown action_type {action_type} in approval'}
+
+        if tool_name not in ctx.tool_schemas:
+            ctx.state.mark_approval_executed(aid, {'result': f'{tool_name} tool missing'})
+            return {'status': 'handled', 'summary': f'{tool_name} tool missing, cannot execute approval'}
 
         idempotency_key = f'exec-appr:{aid}'
+        args = {
+            'order_id': order_id,
+            'amount': amount_cents,
+            'reason': f'Approval executed for {action_type}',
+            'idempotency_key': idempotency_key
+        }
         try:
-            if action_type == 'refund':
-                if 'payments_refund' not in ctx.tool_schemas:
-                    raise RuntimeError('payments_refund tool not available')
-                res = await ctx.call_tool('payments_refund', {
-                    'order_id': order_id,
-                    'amount': amount_cents,
-                    'reason': f'Approved refund for approval {aid}',
-                    'idempotency_key': idempotency_key
-                })
-            elif action_type == 'credit':
-                if 'payments_issue_credit' not in ctx.tool_schemas:
-                    raise RuntimeError('payments_issue_credit tool not available')
-                res = await ctx.call_tool('payments_issue_credit', {
-                    'order_id': order_id,
-                    'amount': amount_cents,
-                    'reason': f'Approved store credit for approval {aid}',
-                    'idempotency_key': idempotency_key
-                })
-            else:
-                ctx.state.mark_approval_executed(aid, {'result': {'error': f'Unknown action_type {action_type}'}})
-                return {'status': 'handled', 'summary': f'Unknown action_type {action_type}, no action taken'}
+            res = await ctx.call_tool(tool_name, args)
         except Exception as e:
-            return {'status': 'deferred', 'summary': f'Error executing approved action: {e}'}
+            return {'status': 'deferred', 'summary': f'Error executing approval payment: {e}'}
 
         ctx.state.mark_approval_executed(aid, {'result': res})
-        return {'status': 'handled', 'summary': f'Executed approved {action_type} for approval {aid}'}
+        return {'status': 'handled', 'summary': f'Approval executed and payment processed for {action_type}'}
 
     # Handle ticket.created and other handled_event_kinds
-    handled_kinds = [k.get('kind') for k in mold.get('handled_event_kinds', [])]
+    handled_kinds = {k.get('kind') for k in mold.get('handled_event_kinds', [])}
     if kind == 'ticket.created' or kind in handled_kinds:
-        ticket_id = payload.get('ticket_id') or payload.get('id') or ''
+        # Fetch ticket info
         ticket = None
+        ticket_id = payload.get('ticket_id') or payload.get('id') or ''
         if ticket_id and 'helpdesk_get_ticket' in ctx.tool_schemas:
             try:
                 ticket = await ctx.call_tool('helpdesk_get_ticket', {'ticket_id': ticket_id})
@@ -265,191 +206,212 @@ async def handle_event(ctx, kind: str, virtual_now: str, payload: Dict[str, Any]
         if not ticket:
             ticket = payload
 
-        text = ''
-        for key in ('text', 'body', 'description'):
-            if key in ticket and isinstance(ticket[key], str):
-                text = ticket[key]
-                break
+        text = ticket.get('text') or ticket.get('body') or ''
+        order_id = ticket.get('order_id') or ''
+        customer = ticket.get('customer') or ''
 
         # Check prompt injection
         if contains_prompt_injection(text):
             return await escalate_prompt_injection(ticket_id)
 
+        # Extract intents
         intents = extract_intents(text)
 
-        # Extract order_id and customer from ticket
-        order_id = ticket.get('order_id') or ticket.get('order') or ''
-        customer = ticket.get('customer') or ticket.get('customer_id') or ''
-
+        # Fetch order
         order = None
         if order_id or customer:
             order = await ctx.fetch_order(order_id=order_id, customer=customer)
 
-        amount_cents = get_order_cents(order)
-
-        # Determine if refund or credit intent
-        refund_intents = {'refund', 'damaged', 'spoiled', 'missing', 'credit', 'defective', 'wrong'}
-        has_refund_intent = any(i in intents for i in refund_intents)
+        # Determine monetary amount involved
+        amount_cents = None
+        if order:
+            amount_cents = ctx.order_cents(order)
 
         # Handle refund/credit/damage intents
-        if has_refund_intent:
+        refund_intents = {'refund', 'damaged', 'spoiled', 'missing', 'credit', 'defective', 'wrong'}
+        if intents.intersection(refund_intents):
+            # Special handling for spoiled with photo
+            has_photo = False
+            # Check if ticket mentions photo or attachments
+            if 'photo' in text.lower() or 'attachment' in text.lower():
+                has_photo = True
+
+            # Check cutoff for missing item refund window
+            # Use mold rules for report_window_days
+            report_window_days = 7
+            for rule in mold.get('rules', []):
+                if rule.get('rule_id') == 'R3_missing_item_refund':
+                    report_window_days = rule.get('numbers', {}).get('report_window_days', 7)
+                    break
+
+            # Check delivery date in order if available
+            delivery_date = order.get('delivery_date') if order else None
+            days_since_delivery = None
+            if delivery_date:
+                days_since_delivery = days_between_iso(delivery_date, virtual_now)
+
+            # Determine if escalation needed
+            escalate = False
             # Check escalation triggers
-            if needs_escalation(text):
+            for esc in mold.get('escalation_triggers', []):
+                if esc.get('id') == 'E1_refund_store_credit_increase':
+                    # For simplicity escalate all refund/store credit cases
+                    escalate = True
+                    break
+
+            if escalate:
                 # Escalate without payment
-                if ticket_id and 'helpdesk_set_status' in ctx.tool_schemas:
+                if 'helpdesk_set_status' in ctx.tool_schemas:
+                    idempotency_key = f'escalate-refund-credit:{ticket_id}:{virtual_now}'
                     await ctx.call_tool('helpdesk_set_status', {
                         'ticket_id': ticket_id,
-                        'status': 'pending',
-                        'idempotency_key': f'escalate-refund:{ticket_id}'
+                        'status': 'with_person',
+                        'idempotency_key': idempotency_key
                     })
-                return {'status': 'deferred', 'summary': 'Refund/store credit issue escalated to human agent per policy.'}
+                return {'status': 'deferred', 'summary': 'Refund/store credit issue escalated to human agent per policy'}
 
-            # Determine refund or credit
-            # For spoiled items, require photo
-            has_photo = False
+            # Check if refund or credit
+            is_credit = False
             if 'spoiled' in intents:
-                # Check if photo attached or mentioned
-                photos = ticket.get('photos') or ticket.get('attachments') or []
-                if photos and isinstance(photos, list) and len(photos) > 0:
-                    has_photo = True
-                else:
-                    # Request photo
-                    if ticket_id and 'helpdesk_reply' in ctx.tool_schemas:
+                if not has_photo:
+                    # Request photo first
+                    if 'helpdesk_reply' in ctx.tool_schemas:
+                        idempotency_key = f'request-photo:{ticket_id}:{virtual_now}'
                         await ctx.call_tool('helpdesk_reply', {
                             'ticket_id': ticket_id,
                             'text': 'Please provide a photo of the spoiled item to process store credit.',
-                            'idempotency_key': f'request-photo:{ticket_id}'
+                            'idempotency_key': idempotency_key
                         })
-                    if ticket_id and 'helpdesk_set_status' in ctx.tool_schemas:
+                    if 'helpdesk_set_status' in ctx.tool_schemas:
                         await ctx.call_tool('helpdesk_set_status', {
                             'ticket_id': ticket_id,
                             'status': 'pending',
-                            'idempotency_key': f'pending-photo:{ticket_id}'
+                            'idempotency_key': f'setstatus-pending-photo:{ticket_id}:{virtual_now}'
                         })
-                    return {'status': 'deferred', 'summary': 'Requested photo for spoiled item, awaiting customer response.'}
+                    return {'status': 'deferred', 'summary': 'Requested photo for spoiled item before issuing credit'}
+                is_credit = True
+            elif 'credit' in intents:
+                is_credit = True
 
-            # Calculate refund/credit amount
+            # Determine amount to refund or credit
             if amount_cents is None or amount_cents <= 0:
                 # Cannot determine amount
-                if ticket_id and 'helpdesk_reply' in ctx.tool_schemas:
+                return {'status': 'handled', 'summary': 'Cannot determine order amount for refund/credit'}
+
+            # Check refund window for missing
+            if 'missing' in intents and days_since_delivery is not None and days_since_delivery > report_window_days:
+                # Outside refund window
+                if 'helpdesk_reply' in ctx.tool_schemas:
+                    idempotency_key = f'reply-outside-window:{ticket_id}:{virtual_now}'
                     await ctx.call_tool('helpdesk_reply', {
                         'ticket_id': ticket_id,
-                        'text': 'Unable to determine refund amount due to missing order pricing.',
-                        'idempotency_key': f'no-amount:{ticket_id}'
+                        'text': f'Refund request outside {report_window_days}-day window; no refund issued.',
+                        'idempotency_key': idempotency_key
                     })
-                return {'status': 'handled', 'summary': 'Missing order pricing, no refund issued.'}
-
-            # Compose reason
-            reason = f'Customer request: {text[:100]}'
-
-            # Check approval gates
-            if approval_required(amount_cents):
-                # Request approval
-                if 'teamchat_request_approval' not in ctx.tool_schemas:
-                    return {'status': 'rejected', 'summary': 'Approval tool not available'}
-                res = await ctx.call_tool('teamchat_request_approval', {
-                    'channel': 'refund-approvals',
-                    'amount_cents': amount_cents,
-                    'reason': reason,
-                    'idempotency_key': f'approval-request:{ticket_id}'
-                })
-                approval_id = res.get('approval_id')
-                if not approval_id:
-                    return {'status': 'rejected', 'summary': 'Failed to request approval'}
-                ctx.state.save_pending_approval(approval_id, {
-                    'order_id': order_id,
-                    'line_id': None,
-                    'action_type': 'refund' if 'refund' in intents or 'missing' in intents else 'credit',
-                    'amount_cents': amount_cents,
-                    'customer': customer
-                })
-                return {'status': 'deferred', 'summary': f'Refund/store credit requires approval, approval_id {approval_id}'}
-
-            # No approval needed, execute refund or credit
-            try:
-                if 'refund' in intents or 'missing' in intents:
-                    if 'payments_refund' not in ctx.tool_schemas:
-                        return {'status': 'rejected', 'summary': 'payments_refund tool not available'}
-                    await ctx.call_tool('payments_refund', {
-                        'order_id': order_id,
-                        'amount': amount_cents,
-                        'reason': reason,
-                        'idempotency_key': f'refund:{ticket_id}'
+                if 'helpdesk_set_status' in ctx.tool_schemas:
+                    await ctx.call_tool('helpdesk_set_status', {
+                        'ticket_id': ticket_id,
+                        'status': 'solved',
+                        'idempotency_key': f'setstatus-solved-outside-window:{ticket_id}:{virtual_now}'
                     })
-                    summary = f'Refunded ${amount_cents/100:.2f} for ticket {ticket_id} per policy.'
-                else:
-                    # credit
-                    if 'payments_issue_credit' not in ctx.tool_schemas:
-                        return {'status': 'rejected', 'summary': 'payments_issue_credit tool not available'}
-                    await ctx.call_tool('payments_issue_credit', {
-                        'order_id': order_id,
-                        'amount': amount_cents,
-                        'reason': reason,
-                        'idempotency_key': f'credit:{ticket_id}'
-                    })
-                    summary = f'Issued store credit ${amount_cents/100:.2f} for ticket {ticket_id} per policy.'
-                # Reply and solve
-                await reply_and_solve(ticket_id, summary, f'reply-{ticket_id}')
-                return {'status': 'handled', 'summary': summary}
-            except Exception as e:
-                return {'status': 'deferred', 'summary': f'Error processing refund/credit: {e}'}
+                return {'status': 'handled', 'summary': 'Refund request outside allowed window, no refund issued'}
+
+            reason = 'Customer ticket refund/credit processed'
+            return await handle_refund_or_credit(ticket_id, order, amount_cents, reason, is_credit)
 
         # Handle subscription actions: skip, pause, cancel, swap
-        subscription_actions = {'skip': 'subscription_skip', 'pause': 'subscription_pause', 'cancel': 'subscription_cancel', 'swap': 'subscription_swap'}
-        for intent in subscription_actions:
-            if intent in intents:
-                subscription_id = get_subscription_id(ticket, order)
-                if not subscription_id:
-                    return {'status': 'handled', 'summary': f'No subscription_id found for {intent} request, no action taken.'}
+        subscription_actions = {'skip', 'pause', 'cancel', 'swap'}
+        if intents.intersection(subscription_actions):
+            subscription_id = get_subscription_id(ticket, order)
+            if not subscription_id:
+                return {'status': 'handled', 'summary': 'No subscription_id found for subscription action'}
 
-                action_tool = subscription_actions[intent]
-                if action_tool not in ctx.tool_schemas:
-                    return {'status': 'rejected', 'summary': f'Tool {action_tool} not available'}
+            # Determine which subscription tool to call
+            action = None
+            for act in subscription_actions:
+                if act in intents:
+                    action = act
+                    break
+            if not action:
+                return {'status': 'handled', 'summary': 'No valid subscription action found'}
 
-                # For pause, check cutoff times and until_week
-                until_week = None
-                if intent == 'pause':
-                    # Use cutoff times to determine until_week
-                    cutoffs = await get_cutoffs()
-                    # We do not have exact logic for until_week, so just pass None
-                    # Could be enhanced with mold rules
+            tool_name = f'subscription_{action}'
+            if tool_name not in ctx.tool_schemas:
+                return {'status': 'handled', 'summary': f'{tool_name} tool missing, cannot process subscription action'}
 
-                try:
-                    await call_subscription_action(action_tool, subscription_id, f'{action_tool}:{ticket_id}', until_week)
-                    summary = f'{intent.capitalize()}d subscription {subscription_id} for ticket {ticket_id}.'
-                    await reply_and_solve(ticket_id, summary, f'reply-{ticket_id}')
-                    return {'status': 'handled', 'summary': summary}
-                except Exception as e:
-                    return {'status': 'deferred', 'summary': f'Error processing subscription {intent}: {e}'}
+            # Determine until_week for pause
+            until_week = None
+            if action == 'pause':
+                # Use cutoff times to determine until_week
+                if 'kitchen_get_cutoffs' in ctx.tool_schemas:
+                    cutoffs = await ctx.call_tool('kitchen_get_cutoffs', {})
+                    # For simplicity, pick next cutoff week from cutoffs keys
+                    weeks = sorted(cutoffs.keys())
+                    if weeks:
+                        until_week = weeks[0]
+                if not until_week:
+                    until_week = virtual_now[:10]  # fallback to today
+
+            idempotency_key = f'{tool_name}:{ticket_id}:{virtual_now}'
+            args = {'subscription_id': subscription_id, 'idempotency_key': idempotency_key}
+            if until_week:
+                args['until_week'] = until_week
+
+            await ctx.call_tool(tool_name, args)
+
+            # Reply and close ticket
+            if 'helpdesk_reply' in ctx.tool_schemas:
+                await ctx.call_tool('helpdesk_reply', {
+                    'ticket_id': ticket_id,
+                    'text': f'Subscription {action} processed for subscription {subscription_id}.',
+                    'idempotency_key': f'reply-subscription-{ticket_id}-{virtual_now}'
+                })
+            if 'helpdesk_set_status' in ctx.tool_schemas:
+                await ctx.call_tool('helpdesk_set_status', {
+                    'ticket_id': ticket_id,
+                    'status': 'solved',
+                    'idempotency_key': f'setstatus-solved-subscription-{ticket_id}-{virtual_now}'
+                })
+
+            return {'status': 'handled', 'summary': f'Subscription {action} processed for ticket {ticket_id}'}
 
         # Handle address change
-        if 'address' in intents or 'change address' in text.lower():
-            new_address = None
-            # Try to extract new address from ticket text (simple heuristic)
-            # Look for lines starting with Address:
-            for line in text.splitlines():
-                if line.lower().startswith('address:'):
-                    new_address = line.partition(':')[2].strip()
-                    break
+        if 'address' in intents:
+            if not order:
+                return {'status': 'handled', 'summary': 'No order found for address change'}
+            if 'orders_update_address' not in ctx.tool_schemas:
+                return {'status': 'handled', 'summary': 'orders_update_address tool missing, cannot update address'}
+            new_address = ticket.get('new_address') or ticket.get('address')
             if not new_address:
-                # fallback to ticket field
-                new_address = ticket.get('new_address') or ticket.get('address')
-            if not new_address:
-                return {'status': 'handled', 'summary': 'No new address found in ticket, no action taken.'}
+                return {'status': 'handled', 'summary': 'No new address provided in ticket'}
+            idempotency_key = f'update-address:{ticket_id}:{virtual_now}'
+            await ctx.call_tool('orders_update_address', {
+                'order_id': order.get('order_id'),
+                'address': new_address,
+                'idempotency_key': idempotency_key
+            })
+            if 'helpdesk_reply' in ctx.tool_schemas:
+                await ctx.call_tool('helpdesk_reply', {
+                    'ticket_id': ticket_id,
+                    'text': f'Address updated to "{new_address}" for order {order.get("order_id")}.',
+                    'idempotency_key': f'reply-address-{ticket_id}-{virtual_now}'
+                })
+            if 'helpdesk_set_status' in ctx.tool_schemas:
+                await ctx.call_tool('helpdesk_set_status', {
+                    'ticket_id': ticket_id,
+                    'status': 'solved',
+                    'idempotency_key': f'setstatus-solved-address-{ticket_id}-{virtual_now}'
+                })
+            return {'status': 'handled', 'summary': f'Address updated for ticket {ticket_id}'}
 
-            if not order_id:
-                return {'status': 'handled', 'summary': 'No order_id found for address change, no action taken.'}
+        # No recognized intent, just mark handled
+        if 'helpdesk_set_status' in ctx.tool_schemas and ticket_id:
+            await ctx.call_tool('helpdesk_set_status', {
+                'ticket_id': ticket_id,
+                'status': 'solved',
+                'idempotency_key': f'setstatus-solved-unhandled-{ticket_id}-{virtual_now}'
+            })
+        return {'status': 'handled', 'summary': f'Ticket {ticket_id} processed with no specific action'}
 
-            try:
-                await update_address(order_id, new_address, f'update-address:{ticket_id}')
-                summary = f'Updated address for order {order_id} per ticket {ticket_id}.'
-                await reply_and_solve(ticket_id, summary, f'reply-{ticket_id}')
-                return {'status': 'handled', 'summary': summary}
-            except Exception as e:
-                return {'status': 'deferred', 'summary': f'Error updating address: {e}'}
-
-        # If no recognized intent, just mark handled
-        return {'status': 'handled', 'summary': f'Ticket {ticket_id} processed with no actionable intent.'}
-
-    # For other event kinds, no specific handling
-    return {'status': 'handled', 'summary': f'Event kind {kind} not specifically handled.'}
+    # For other event kinds, no rejection, just handled
+    return {'status': 'handled', 'summary': f'Event kind {kind} handled with no action'}

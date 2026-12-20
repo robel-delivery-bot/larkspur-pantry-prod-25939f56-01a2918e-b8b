@@ -12,3 +12,6 @@
 - **#4** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Repair gate failures (1.0.0, attempt 1)
   - Commit: `6fd4d4a359b0aee5ee5cecabb7e1638bf0a79105`
   - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/4
+- **#5** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Repair gate failures (1.0.0, attempt 2)
+  - Commit: `fb9691a46098588c9e317e80d1d283d917cfb032`
+  - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/5
