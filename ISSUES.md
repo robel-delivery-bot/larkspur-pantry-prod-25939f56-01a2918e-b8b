@@ -21,3 +21,6 @@
 - **#7** [closed] (implement, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Implement Larkspur Pantry domain engine (1.1.0)
   - Commit: `4f9ceccb85d82ba43deba632c4c3c0d0807736ff`
   - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/7
+- **#8** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Repair gate failures (1.1.0, attempt 1)
+  - Commit: `df3d3bfc61a548baddf1261940b36f3d06644740`
+  - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/8

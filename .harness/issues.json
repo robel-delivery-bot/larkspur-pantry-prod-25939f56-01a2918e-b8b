@@ -82,5 +82,17 @@
     "created_at": "2026-12-20T04:08:31.753782+00:00",
     "closed_at": "2026-12-20T04:09:21.767463+00:00",
     "commit_sha": "4f9ceccb85d82ba43deba632c4c3c0d0807736ff"
+  },
+  {
+    "issue_number": 8,
+    "title": "Repair gate failures (1.1.0, attempt 1)",
+    "body": "Failed IDs: ['case-002', 'case-003', 'case-004', 'case-005', 'case-010', 'holdout_approval_gate_above_threshold']\nSummary: case-002 (status 'handled' not in ['rejected']), case-003 (status 'deferred' not in ['handled']), case-004 (expected teamchat_request_approval call above threshold), case-005 (status 'deferred' not in ['handled']), case-010 (status 'handled' not in ['deferred']), holdout_approval_gate_above_threshold (expected teamchat_request_approval call above threshold)",
+    "stage": "repair",
+    "run_id": "01a2918e-b8bc-7022-9da2-676f80cb92f2",
+    "status": "closed",
+    "url": "https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/8",
+    "created_at": "2026-12-20T04:10:23.187967+00:00",
+    "closed_at": "2026-12-20T04:11:23.235211+00:00",
+    "commit_sha": "df3d3bfc61a548baddf1261940b36f3d06644740"
   }
 ]
