@@ -18,3 +18,6 @@
 - **#6** [closed] (repair, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Activate safe conservative fallback (1.0.0)
   - Commit: `85845e89a4e471d7f5e0ba4ed4554937f35ea73a`
   - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/6
+- **#7** [closed] (implement, run `01a2918e-b8bc-7022-9da2-676f80cb92f2`): Implement Larkspur Pantry domain engine (1.1.0)
+  - Commit: `4f9ceccb85d82ba43deba632c4c3c0d0807736ff`
+  - URL: https://github.com/robel-delivery-bot/larkspur-pantry-prod-25939f56-01a2918e-b8b/issues/7
